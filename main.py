@@ -4,6 +4,7 @@ import math
 import subprocess
 from collections import deque
 
+import numpy as np
 import Quartz
 from AppKit import NSEvent
 import mediapipe as mp
@@ -19,6 +20,14 @@ KEY_TAB, KEY_UP, KEY_CMD = 48, 126, 55
 CMD = Quartz.kCGEventFlagMaskCommand
 SHIFT = Quartz.kCGEventFlagMaskShift
 CTRL = Quartz.kCGEventFlagMaskControl
+
+# Face recognition
+FACE_DETECTOR = "face_detection_yunet_2023mar.onnx"
+FACE_RECOGNIZER = "face_recognition_sface_2021dec.onnx"
+FACE_MATCH = 0.40        # cosine similarity needed to count as you (OpenCV suggests 0.363)
+FACE_CHECK_EVERY = 1.0   # seconds between face checks
+FACE_TIMEOUT = 3.0       # lock if your face hasn't been confirmed for this long
+WRIST_MATCH = 0.08       # how close a hand's wrist must be to your body's wrist
 
 
 def dist(a, b):
@@ -77,19 +86,43 @@ def set_volume(v):
     subprocess.Popen(["osascript", "-e", f"set volume output volume {int(v)}"])
 
 
+def face_score(frame, face, recognizer, me):
+    """Best similarity between this face and any of your enrolled samples."""
+    feature = recognizer.feature(recognizer.alignCrop(frame, face))
+    return max(recognizer.match(feature, me[i:i + 1], cv2.FaceRecognizerSF_FR_COSINE)
+               for i in range(len(me)))
+
+
 cap = cv2.VideoCapture(0)
 
 if not cap.isOpened():
     print("Error: Could not open video stream.")
     exit()
 
-options = vision.HandLandmarkerOptions(
+hand_options = vision.HandLandmarkerOptions(
     base_options=mp_tasks.BaseOptions(model_asset_path="hand_landmarker.task"),
     running_mode=vision.RunningMode.VIDEO,
-    num_hands=2,
+    num_hands=4,
 )
-landmarker = vision.HandLandmarker.create_from_options(options)
+landmarker = vision.HandLandmarker.create_from_options(hand_options)
+
+body_options = vision.PoseLandmarkerOptions(
+    base_options=mp_tasks.BaseOptions(model_asset_path="pose_landmarker_lite.task"),
+    running_mode=vision.RunningMode.VIDEO,
+    num_poses=4,
+)
+body_landmarker = vision.PoseLandmarker.create_from_options(body_options)
+
+me = np.load("me.npy")
+recognizer = cv2.FaceRecognizerSF.create(FACE_RECOGNIZER, "")
+face_detector = None
 start = time.time()
+
+# Who you are in the frame
+my_center = None        # normalized (x, y) of your nose
+last_face_check = 0
+last_confirmed = 0
+my_face_box = None
 
 # Pose smoothing
 raw_pose = {}
@@ -125,21 +158,65 @@ while True:
         break
 
     frame = cv2.flip(frame, 1)
-
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-    timestamp = int((time.time() - start) * 1000)
-    result = landmarker.detect_for_video(mp_image, timestamp)
-
     h, w = frame.shape[:2]
     now = time.time()
 
-    for hand in result.hand_landmarks:
-        for point in hand:
-            px, py = int(point.x * w), int(point.y * h)
-            cv2.circle(frame, (px, py), 4, (0, 255, 0), -1)
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+    timestamp = int((now - start) * 1000)
+    result = landmarker.detect_for_video(mp_image, timestamp)
+    bodies = body_landmarker.detect_for_video(mp_image, timestamp)
 
+    # 1. Every second, check faces and find yours (before anything is drawn on the frame)
+    if now - last_face_check > FACE_CHECK_EVERY:
+        last_face_check = now
+        if face_detector is None:
+            face_detector = cv2.FaceDetectorYN.create(FACE_DETECTOR, "", (w, h), 0.8)
+        _, faces = face_detector.detect(frame)
+        my_face_box = None
+        if faces is not None:
+            best = FACE_MATCH
+            for face in faces:
+                x, y, fw, fh = face[:4]
+                center = ((x + fw / 2) / w, (y + fh / 2) / h)
+                score = face_score(frame, face, recognizer, me)
+                if score > best:
+                    best = score
+                    my_center = center
+                    my_face_box = face[:4].astype(int)
+                    last_confirmed = now
+                elif my_center and math.hypot(center[0] - my_center[0], center[1] - my_center[1]) < 0.15:
+                    # Someone who isn't you is standing where you were: lock immediately
+                    my_center = None
+
+    unlocked = my_center is not None and now - last_confirmed < FACE_TIMEOUT
+
+    # 2. Find your body: the one whose nose is where your face is, and follow it between checks
+    my_body = None
+    if unlocked:
+        best_d = 0.15
+        for body in bodies.pose_landmarks:
+            d = math.hypot(body[0].x - my_center[0], body[0].y - my_center[1])
+            if d < best_d:
+                best_d, my_body = d, body
+        if my_body:
+            my_center = (my_body[0].x, my_body[0].y)
+
+    my_wrists = [(my_body[15].x, my_body[15].y), (my_body[16].x, my_body[16].y)] if my_body else []
+
+    if my_face_box is not None and unlocked:
+        x, y, fw, fh = my_face_box
+        cv2.rectangle(frame, (x, y), (x + fw, y + fh), (0, 255, 0), 2)
+
+    # 3. Only hands attached to your body get through
     for hand, handed in zip(result.hand_landmarks, result.handedness):
+        mine = any(math.hypot(hand[0].x - wx, hand[0].y - wy) < WRIST_MATCH for wx, wy in my_wrists)
+        color = (0, 255, 0) if mine else (120, 120, 120)
+        for point in hand:
+            cv2.circle(frame, (int(point.x * w), int(point.y * h)), 4, color, -1)
+        if not mine:
+            continue
+
         label = "Left" if handed[0].category_name == "Right" else "Right"
 
         # Only trust a pose after it holds for 6 frames in a row
@@ -244,10 +321,14 @@ while True:
         cv2.putText(frame, f"{label}: {pose}", (wx - 50, wy + 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
 
-    # Let go of Cmd once you stop swiping through apps
-    if cmd_held and now - last_app_swipe > 1.0:
+    # Let go of Cmd once you stop swiping through apps, or if you're no longer recognized
+    if cmd_held and (now - last_app_swipe > 1.0 or not unlocked):
         key(KEY_CMD, False, 0)
         cmd_held = False
+
+    status = "UNLOCKED" if unlocked and my_body else "LOCKED - face not recognized"
+    cv2.putText(frame, status, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9,
+                (0, 255, 0) if unlocked and my_body else (0, 0, 255), 2)
 
     cv2.imshow('Video Stream', frame)
 
